@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -7,6 +7,7 @@ const dataDir = () => app.getPath('userData');
 const dataFile = () => path.join(dataDir(), 'notes.json');
 const backupFile = () => path.join(dataDir(), 'notes.backup.json');
 const stateFile = () => path.join(dataDir(), 'window.json');
+const logFile = () => path.join(dataDir(), 'error.log');
 
 let win;
 
@@ -15,6 +16,43 @@ if (process.env.GLASS_NOTES_DATA) app.setPath('userData', process.env.GLASS_NOTE
 
 function readJSON(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+// Problems are written to error.log next to the notes, so a failed start can be diagnosed.
+function logError(where, err) {
+  try {
+    fs.mkdirSync(dataDir(), { recursive: true });
+    const file = logFile();
+    if (fs.existsSync(file) && fs.statSync(file).size > 512 * 1024) fs.renameSync(file, file + '.old');
+    const detail = err && err.stack ? err.stack : typeof err === 'object' ? JSON.stringify(err) : String(err);
+    fs.appendFileSync(file, `[${new Date().toISOString()}] v${app.getVersion()} ${where}: ${detail}\n`);
+  } catch {}
+}
+process.on('uncaughtException', (err) => {
+  logError('main', err);
+  try { dialog.showErrorBox('Glass Notes ran into a problem', `${err.message}\n\nDetails were saved to:\n${logFile()}`); } catch {}
+});
+
+// Only reuse a saved window position if most of the window would actually be on a screen.
+// (A monitor that was unplugged, or a resolution change, would otherwise open it out of sight.)
+function visibleBounds(saved) {
+  const size = { width: Math.max(760, saved.width || 1280), height: Math.max(520, saved.height || 820) };
+  if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return size;
+  const fits = screen.getAllDisplays().some(({ workArea: a }) => {
+    const w = Math.min(saved.x + size.width, a.x + a.width) - Math.max(saved.x, a.x);
+    const h = Math.min(saved.y + size.height, a.y + a.height) - Math.max(saved.y, a.y);
+    return w >= 200 && h >= 120 && saved.y >= a.y - 10 && saved.y < a.y + a.height - 40;
+  });
+  if (!fits) return size; // let Windows centre it on the main screen
+  const area = screen.getDisplayMatching({ x: saved.x, y: saved.y, ...size }).workArea;
+  return { x: saved.x, y: saved.y, width: Math.min(size.width, area.width), height: Math.min(size.height, area.height) };
+}
+
+function showWindow() {
+  if (!win || win.isDestroyed()) return createWindow();
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
 }
 
 // Write to a temp file first, then rename, so a crash never leaves a half-written file.
@@ -27,10 +65,7 @@ function writeAtomic(file, text) {
 function createWindow() {
   const saved = readJSON(stateFile()) || {};
   win = new BrowserWindow({
-    width: saved.width || 1280,
-    height: saved.height || 820,
-    x: saved.x,
-    y: saved.y,
+    ...visibleBounds(saved),
     minWidth: 760,
     minHeight: 520,
     backgroundColor: '#07070d',
@@ -49,6 +84,16 @@ function createWindow() {
   });
   if (saved.maximized) win.maximize();
   win.once('ready-to-show', () => win.show());
+  // Never stay invisible: show the window even if the page is slow or failed to load.
+  setTimeout(() => { if (win && !win.isDestroyed() && !win.isVisible()) win.show(); }, 4000);
+  win.webContents.on('did-fail-load', (_e, code, desc) => logError('load', `${code} ${desc}`));
+  win.webContents.on('render-process-gone', (_e, details) => {
+    logError('renderer', details);
+    if (details.reason !== 'clean-exit' && !win.isDestroyed()) win.reload();
+  });
+  win.webContents.on('console-message', (_e, level, message, line, source) => {
+    if (level >= 3) logError('page', `${message} (${source}:${line})`);
+  });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   // Links inside notes open in the user's browser, never inside the app.
@@ -189,13 +234,17 @@ ipcMain.handle('image:pick', async () => {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
-  });
+  // Opening the app again while it's running brings the existing window forward,
+  // and rebuilds it if that copy somehow lost its window.
+  app.on('second-instance', () => { if (app.isReady()) showWindow(); });
   app.whenReady().then(() => {
     if (!isMac) Menu.setApplicationMenu(null);
     createWindow();
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  }).catch((err) => {
+    logError('startup', err);
+    dialog.showErrorBox('Glass Notes could not start', `${err.message}\n\nDetails were saved to:\n${logFile()}`);
+    app.exit(1);
   });
   app.on('window-all-closed', () => { if (!isMac) app.quit(); });
 }
